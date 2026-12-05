@@ -3,7 +3,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from . import knowledge, logs
+from . import knowledge, lm_tls, logs
 
 LEVEL_RANK = {"info": 0, "warn": 1, "error": 2}
 _RULE_LEVEL = {"fail": "error", "warn": "warn", "info": "info"}
@@ -20,6 +20,7 @@ class Event:
     text: str
     rule: str = ""     # название сработавшего правила базы знаний
     count: int = 1     # сколько подряд одинаковых записей свёрнуто в эту строку
+    advice: str = ""
 
 
 def _combined_rules():
@@ -45,6 +46,7 @@ def collect(cfg: dict, hours: float, min_level: str = "warn", needle: str = "", 
     border = datetime.now() - timedelta(hours=hours)
     classifier = logs.Classifier(cfg)
     rx, rules = _combined_rules()
+    controller_rx = next((re.compile(r.pattern, re.I) for r in rules.values() if r.key == lm_tls.RULE_KEY), None)
     wanted = LEVEL_RANK[min_level]
     needle = needle.strip().lower()
     events: list[Event] = []
@@ -61,29 +63,30 @@ def collect(cfg: dict, hours: float, min_level: str = "warn", needle: str = "", 
             source = _source_name(entry["name"], f)
             current = None
             latest: dict[tuple, Event] = {}  # последняя запись каждого текста (чередующиеся повторы тоже сворачиваются)
-            for ln in lines:
+            for ln in lm_tls.records(lines, controller_rx):
                 t = logs.line_time(ln)
                 if t:
                     current = t
                 if current is None or current < border or not ln.strip():
                     continue
-                level, rule = classifier.level(ln), ""
+                level, rule, advice = classifier.level(ln), "", ""
                 if rx:
                     m = rx.search(ln)
                     if m and m.lastgroup:
                         r = rules[m.lastgroup]
                         rule = r.title
+                        advice = lm_tls.advice(ln, r.advice) if r.key == lm_tls.RULE_KEY else r.advice
                         level = max(level, _RULE_LEVEL[r.level], key=LEVEL_RANK.get)
                 if LEVEL_RANK[level] < wanted or (needle and needle not in ln.lower()):
                     continue
                 text = ln.strip()
-                key = (level, _normalize(text))
+                key = (level, _normalize(text), advice)
                 ev = latest.get(key)
                 if ev is not None and current - ev.last_time <= COLLAPSE_GAP:  # тот же текст — сворачиваем
                     ev.count += 1
                     ev.last_time = max(ev.last_time, current)
                     continue
-                ev = Event(current, current, source, level, text[:600], rule)
+                ev = Event(current, current, source, level, text[:600], rule, advice=advice)
                 events.append(ev)
                 latest[key] = ev
     events.sort(key=lambda e: e.time)

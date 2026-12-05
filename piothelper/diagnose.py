@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import checks, config, errorlog, firewall, fixes, knowledge, logs, stats
+from . import checks, config, errorlog, firewall, fixes, knowledge, lm_tls, logs, stats
 from .checks import FAIL, INFO, OK, WARN
 
 
@@ -629,8 +629,67 @@ def _check_auth_endpoint(host: str) -> str:
             "Проверка соединения не выполняет запрос авторизации.")
 
 
+def _log_hits(lines, rx, exclude):
+    return [line for line in lines if rx.search(line) and not (exclude and exclude.search(line))]
+
+
+def _diagnose_log(cfg, path, where, rules, controller_rx):
+    try:
+        lines = list(lm_tls.records(logs.read_tail(path, cfg["tail_kb"]), controller_rx))
+    except OSError:
+        return []
+    out = []
+    recent, has_ts = logs.recent_lines(lines, cfg["recent_hours"])
+    for rule, rx in rules:
+        # Общая ошибка сертификата остаётся для независимых событий.
+        exclude = controller_rx if rule.key == "cert" else None
+        hits = _log_hits(recent, rx, exclude)
+        if not hits:
+            old = _log_hits(lines, rx, exclude)
+            if old and has_ts:  # встречалось раньше, сейчас нет
+                t = next((logs.line_time(ln) for ln in reversed(old) if logs.line_time(ln)), None)
+                when = f"последний раз {t:%d.%m.%Y %H:%M}" if t else "давно"
+                detail = f"Встречалось записей в хвосте файла: {len(old)}."
+                if rule.key == lm_tls.RULE_KEY:
+                    detail += "\n" + lm_tls.detail(old[-1], rule.advice)
+                out.append(Finding(INFO, f"{where}: {rule.title} — было раньше ({when}), за {cfg['recent_hours']} ч нет",
+                                   detail))
+            continue
+        level = {"fail": FAIL, "warn": WARN, "info": INFO}[rule.level]
+        title = f"{where}: {rule.title} (за {cfg['recent_hours']} ч: {len(hits)})" if has_ts else \
+            f"{where}: {rule.title} (совпадений: {len(hits)})"
+        detail = f"{rule.advice}\nПоследняя строка: {hits[-1].strip()[:200]}"
+        fix = None
+        if rule.key == lm_tls.RULE_KEY:
+            detail = lm_tls.detail(hits[-1], rule.advice)
+        if rule.key == "ts_auth_timeout":
+            endpoint = AUTH_ENDPOINT.search(hits[-1])
+            if endpoint:
+                host = endpoint.group(1).lower()
+                fix = Fix(f"Проверить {host}:19101",
+                          "Проверить DNS, исходящий TCP и TLS с компьютера, на котором запущен PIoTHelper.",
+                          lambda host=host: _check_auth_endpoint(host), needs_admin=False)
+        last = next((logs.line_time(ln) for ln in reversed(hits) if logs.line_time(ln)), None)
+        if rule.key in knowledge.TRANSIENT_KEYS and last and has_ts:
+            quiet = (datetime.datetime.now() - last).total_seconds() / 60
+            if quiet > cfg["resolved_minutes"]:  # давно не повторяется — устранено
+                out.append(Finding(INFO, f"{where}: {rule.title} — было, не повторяется с {last:%H:%M} "
+                                         f"(записей: {len(hits)})", detail))
+                continue
+        if rule.key == "lic":  # ищем льготную дату и считаем остаток дней
+            m = re.search(r"сроком до (\d{2})\.(\d{2})\.(\d{4})", " ".join(hits))
+            if m:
+                left = (datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1))) - datetime.date.today()).days
+                title += f" — льготный срок до {m.group(1)}.{m.group(2)}.{m.group(3)} (осталось дн.: {left})"
+                level = FAIL if left <= 3 else WARN
+        out.append(Finding(level, title, detail, fix))
+    return out
+
+
 def check_logs(cfg: dict) -> list[Finding]:
     rules = [(r, re.compile(r.pattern, re.I)) for r in knowledge.RULES]
+    controller_rules = [(r, rx) for r, rx in rules if r.key == lm_tls.RULE_KEY]
+    controller_rx = controller_rules[0][1] if controller_rules else None
     out, any_log = [], False
     for entry in cfg["paths"]:
         if entry["kind"] != "log":
@@ -639,48 +698,13 @@ def check_logs(cfg: dict) -> list[Finding]:
         if not files:
             continue
         any_log = True
-        try:
-            lines = logs.read_tail(files[0], cfg["tail_kb"])
-        except OSError:
-            continue
-        recent, has_ts = logs.recent_lines(lines, cfg["recent_hours"])
-        for rule, rx in rules:
-            hits = [ln for ln in recent if rx.search(ln)]
-            where = f"{entry['name']} / {files[0].name}"
-            if not hits:
-                old = [ln for ln in lines if rx.search(ln)]
-                if old and has_ts:  # встречалось раньше, сейчас нет
-                    t = next((logs.line_time(ln) for ln in reversed(old) if logs.line_time(ln)), None)
-                    when = f"последний раз {t:%d.%m.%Y %H:%M}" if t else "давно"
-                    out.append(Finding(INFO, f"{where}: {rule.title} — было раньше ({when}), за {cfg['recent_hours']} ч нет",
-                                       f"Встречалось записей в хвосте файла: {len(old)}."))
-                continue
-            level = {"fail": FAIL, "warn": WARN, "info": INFO}[rule.level]
-            title = f"{where}: {rule.title} (за {cfg['recent_hours']} ч: {len(hits)})" if has_ts else \
-                f"{where}: {rule.title} (совпадений: {len(hits)})"
-            detail = f"{rule.advice}\nПоследняя строка: {hits[-1].strip()[:200]}"
-            fix = None
-            if rule.key == "ts_auth_timeout":
-                endpoint = AUTH_ENDPOINT.search(hits[-1])
-                if endpoint:
-                    host = endpoint.group(1).lower()
-                    fix = Fix(f"Проверить {host}:19101",
-                              "Проверить DNS, исходящий TCP и TLS с компьютера, на котором запущен PIoTHelper.",
-                              lambda host=host: _check_auth_endpoint(host), needs_admin=False)
-            last = next((logs.line_time(ln) for ln in reversed(hits) if logs.line_time(ln)), None)
-            if rule.key in knowledge.TRANSIENT_KEYS and last and has_ts:
-                quiet = (datetime.datetime.now() - last).total_seconds() / 60
-                if quiet > cfg["resolved_minutes"]:  # давно не повторяется — устранено
-                    out.append(Finding(INFO, f"{where}: {rule.title} — было, не повторяется с {last:%H:%M} "
-                                             f"(записей: {len(hits)})", detail))
-                    continue
-            if rule.key == "lic":  # ищем льготную дату и считаем остаток дней
-                m = re.search(r"сроком до (\d{2})\.(\d{2})\.(\d{4})", " ".join(hits))
-                if m:
-                    left = (datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1))) - datetime.date.today()).days
-                    title += f" — льготный срок до {m.group(1)}.{m.group(2)}.{m.group(3)} (осталось дн.: {left})"
-                    level = FAIL if left <= 3 else WARN
-            out.append(Finding(level, title, detail, fix))
+        latest = files[0]
+        out.extend(_diagnose_log(cfg, latest, f"{entry['name']} / {latest.name}", rules, controller_rx))
+        # В общей папке ЕСМ самое свежее событие может принадлежать другой службе.
+        if controller_rules:
+            for path in files[1:]:
+                if re.fullmatch(r"esm-cm(?:_\d+)?\.log", path.name, re.I):
+                    out.extend(_diagnose_log(cfg, path, f"{entry['name']} / {path.name}", controller_rules, controller_rx))
     if not any_log:
         out.append(Finding(INFO, "Логи не проанализированы", "Укажите пути к логам на вкладке «Пути»."))
     elif not out:

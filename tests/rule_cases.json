@@ -109,6 +109,10 @@
     "com": [
       "Произошла ошибка проверки средствами ККТ: Соединение не установлено"
     ],
+    "lm_controller_tls": [
+      "ERR Не удалось подготовить TLS реквизиты для lm_controller: ошибка добавления сертификата",
+      "ERR Не удаётся подготовить TLS-реквизиты для lm-controller: access denied"
+    ],
     "cert": [
       "tls: certificate error: unknown authority",
       "Сертификат сервера просрочен"
@@ -138,6 +142,7 @@
     "{\"params\":[{\"id\":65645,\"type\":3}],\"result\":{\"description\":\"Ошибок нет\",\"error\":0}}",
     "2026-10-15 15:42:03.667 INF Получен запрос POST /api/v1/codes/check",
     "INF Статус ЛМ ЧЗ 2.0 получен: версия=2.6.1-7, статус=ready, режим=active",
+    "INF TLS реквизиты для lm_controller подготовлены",
     "listening on port 5040",
     "listening on port 4045",
     "Фискальный документ 40499 создан, сумма 4140",

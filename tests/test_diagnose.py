@@ -1,10 +1,11 @@
 import json
+import os
 import re
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
-from piothelper import checks, diagnose, fixes, knowledge, logs, portowner
+from piothelper import checks, diagnose, fixes, knowledge, logs, portowner, timeline
 
 LOCAL_TZ = timezone(timedelta(hours=5))
 
@@ -23,6 +24,67 @@ def _write(tmp_path, name, lines):
 
 def _stamp(minutes_ago=0):
     return f"{datetime.now() - timedelta(minutes=minutes_ago):%Y-%m-%d %H:%M:%S}"
+
+
+LM_TLS_ERROR = "ERR Не удалось подготовить TLS реквизиты для lm_controller: ошибка добавления сертификата"
+
+
+def test_lm_tls_screenshot_in_shared_esm_directory(cfg, tmp_path):
+    stamp = datetime.now().strftime("%Y.%m.%d %H:%M:%S") + ".820"
+    cm = _write(tmp_path, "esm-cm_00000000000001.log", [f"{stamp} {LM_TLS_ERROR}"] * 3)
+    latest = _write(tmp_path, "esm-api.log", [f"{_stamp()} INF готов"])
+    os.utime(cm, (latest.stat().st_mtime - 5,) * 2)
+    findings = diagnose.check_logs(_logcfg(cfg, tmp_path))
+    finding, = findings
+    assert finding.level == "fail" and finding.fix is None
+    assert cm.name in finding.title and "lm_controller" in finding.title and "48 ч: 3" in finding.title
+    assert stamp in finding.detail and "журналом контроллера" in finding.detail
+
+
+@pytest.mark.parametrize("reason,action", [
+    ("open client.key: Access is denied.", "учётную запись"),
+    ("open client.pem: The system cannot find the file specified.", "Исправьте путь"),
+    ("tls: private key does not match public key", "из одного комплекта"),
+    ("tls: failed to find any PEM data in certificate input", "формат"),
+    ("x509: certificate has expired or is not yet valid", "часовой пояс"),
+    ("x509: certificate signed by unknown authority", "цепочку"),
+    ("x509: certificate is valid for controller.lan, not localhost", "SAN"),
+    ("CertAddCertificateContextToStore: 0x80092005", "отпечаток"),
+])
+def test_lm_tls_reports_remedy_for_nested_error(cfg, tmp_path, reason, action):
+    path = _write(tmp_path, "esm-cm.log", [f"{_stamp()} {LM_TLS_ERROR}", f"  Причина: {reason}"])
+    _logcfg(cfg, path)
+    finding, = diagnose.check_logs(cfg)
+    assert finding.level == "fail" and action in finding.detail
+    event, = timeline.collect(cfg, 48, "error")
+    assert "lm_controller" in event.rule and action in event.advice
+
+
+def test_lm_tls_does_not_borrow_cause_from_another_event(cfg, tmp_path):
+    path = _write(tmp_path, "esm-cm.log", [
+        f"{_stamp(5)} {LM_TLS_ERROR}: x509: certificate has expired",
+        f"{_stamp(1)} {LM_TLS_ERROR}",
+        f"{_stamp(1)} ERR CDN TLS certificate error: unknown authority",
+    ])
+    findings = diagnose.check_logs(_logcfg(cfg, path))
+    assert len(findings) == 2
+    controller = next(f for f in findings if "lm_controller" in f.title)
+    assert "журналом контроллера" in controller.detail and "48 ч: 2" in controller.title
+    other = next(f for f in findings if "Ошибка сертификата" in f.title)
+    assert "48 ч: 1" in other.title and "CDN" in other.detail
+
+
+def test_lm_tls_shows_the_file_named_in_the_failure(cfg, tmp_path):
+    key_path = r"C:\Program Data\ESM\client.key"
+    log = _write(tmp_path, "esm-cm.log", [f'{_stamp()} {LM_TLS_ERROR}: open "{key_path}": access denied'])
+    finding, = diagnose.check_logs(_logcfg(cfg, log))
+    assert f"Файл из журнала: {key_path}" in finding.detail
+
+
+def test_historical_lm_tls_retains_its_remedy(cfg, tmp_path):
+    path = _write(tmp_path, "esm-cm.log", [f"{_stamp(72 * 60)} {LM_TLS_ERROR}: отказано в доступе"])
+    finding, = diagnose.check_logs(_logcfg(cfg, path))
+    assert finding.level == "info" and "было раньше" in finding.title and "учётную запись" in finding.detail
 
 
 # ---------- смена ----------

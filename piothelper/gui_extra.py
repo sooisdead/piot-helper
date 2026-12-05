@@ -120,8 +120,7 @@ class TimelineTab(ttk.Frame):
         if e.count > 1:
             text += f"\n\nПовторялось {e.count} раз до {e.last_time:%H:%M:%S}."
         if e.rule:
-            rule = next((r for r in knowledge.RULES if r.title == e.rule), None)
-            text += f"\n\nИзвестная ошибка: {e.rule}" + (f"\n{rule.advice}" if rule and rule.advice else "")
+            text += f"\n\nИзвестная ошибка: {e.rule}" + (f"\n{e.advice}" if e.advice else "")
         self._set_detail(text)
 
     def save(self):
