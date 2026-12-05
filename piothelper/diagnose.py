@@ -496,7 +496,7 @@ def check_expired_goods(cfg: dict) -> list[Finding]:
                     seen.add(key)
                     try:
                         # ЦРПТ предписывает сравнивать с местным временем проверки без пересчёта зоны expireDate.
-                        expiry = datetime.datetime.fromisoformat(raw or "").replace(tzinfo=None)
+                        expiry = datetime.datetime.fromisoformat((raw or "").replace("Z", "+00:00")).replace(tzinfo=None)
                     except ValueError:
                         missing += 1
                         continue
