@@ -59,7 +59,7 @@ def system_handles():
         if status != 0:
             raise OSError(f"NtQuerySystemInformation: 0x{status:08x}")
         count = ctypes.c_size_t.from_buffer(buf).value
-        return (HandleEntry * count).from_buffer(buf, 16)  # заголовок: 2 * size_t
+        return (HandleEntry * count).from_buffer(buf, 2 * ctypes.sizeof(ctypes.c_size_t))  # заголовок: 2 * size_t
 
 
 def enable_debug_privilege() -> None:
@@ -87,7 +87,7 @@ def object_name(handle) -> str:
     if ntdll.NtQueryObject(handle, 1, buf, 2048, ctypes.byref(ret)) != 0:
         return ""
     length = int.from_bytes(buf.raw[:2], "little")
-    ptr = ctypes.c_void_p.from_buffer(buf, 8).value
+    ptr = ctypes.c_void_p.from_buffer(buf, ctypes.sizeof(PVOID)).value
     return ctypes.wstring_at(ptr, length // 2) if ptr and length else ""
 
 

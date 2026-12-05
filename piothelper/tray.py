@@ -51,7 +51,7 @@ class NOTIFYICONDATAW(ctypes.Structure):
 
 class MSG(ctypes.Structure):
     _fields_ = [("hwnd", wt.HWND), ("message", wt.UINT), ("wParam", wt.WPARAM), ("lParam", wt.LPARAM), ("time", wt.DWORD),
-                ("pt", wt.POINT)]
+                ("pt", wt.POINT), ("lPrivate", wt.DWORD)]
 
 
 user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]

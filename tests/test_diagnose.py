@@ -155,6 +155,31 @@ def test_external_total_outage_is_single_finding(monkeypatch, cfg):
     assert len(res) == 1 and res[0].level == "fail" and "интернета" in res[0].detail
 
 
+def test_registration_timeout_offers_check_for_logged_endpoint(monkeypatch, cfg, tmp_path):
+    log = _write(tmp_path, "esm-cm.log", [
+        f'{_stamp(30)} ERR Post "https://cdn05-ts.crpt.ru:19101/api/v4/auth": context deadline exceeded',
+    ])
+    findings = diagnose.check_logs(_logcfg(cfg, log))
+    finding = next(f for f in findings if "таймаут авторизации" in f.title)
+    assert finding.fix and not finding.fix.needs_admin
+    monkeypatch.setattr(diagnose, "_check_auth_endpoint", lambda host: f"checked {host}")
+    assert finding.fix.run() == "checked cdn05-ts.crpt.ru"
+
+
+@pytest.mark.parametrize("error,expected", [
+    (diagnose.socket.gaierror, "DNS не разрешает"),
+    (TimeoutError, "таймаут TCP"),
+])
+def test_registration_connection_check_explains_network_failure(monkeypatch, error, expected):
+    def connect(address, timeout):
+        assert address == ("cdn05-ts.crpt.ru", 19101)
+        assert timeout == 4.0
+        raise error()
+
+    monkeypatch.setattr(diagnose.socket, "create_connection", connect)
+    assert expected in diagnose._check_auth_endpoint("cdn05-ts.crpt.ru")
+
+
 # ---------- конфиг ЕСМ ----------
 
 def test_esm_config_timeout_fix_makes_backup_and_preserves_bom(cfg, tmp_path):

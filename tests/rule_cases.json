@@ -1,6 +1,11 @@
 {
   "_comment": "Для КАЖДОГО правила из rules.json нужны примеры строк, которые оно обязано находить (match). Все данные вымышленные.",
   "match": {
+    "ts_auth_timeout": [
+      "Установка КК Post \"https://cdn05-ts.crpt.ru:19101/api/v4/auth\": context deadline exceeded",
+      "Post \"https://cdn11-ts.crpt.ru:19101/api/v4/auth\": net/http: TLS handshake timeout",
+      "Post \"https://cdn01.crpt.ru:19101/api/v4/auth\": dial tcp: i/o timeout"
+    ],
     "lm_missing": [
       "WRN Не удалось получить статус ЛМ контроллер: error 2059: ЛМ Контроллер не смог найти ЛМ ЧЗ",
       "ЛМ ЧЗ не найден",
@@ -122,6 +127,9 @@
     ]
   },
   "no_match": [
+    "Post \"https://cdn05-ts.crpt.ru:19101/api/v4/true-api/codes/check\": context deadline exceeded",
+    "Post \"https://cdn05-ts.crpt.ru:19101/api/v4/auth-test\": context deadline exceeded",
+    "Post \"https://example.com:19101/api/v4/auth\": context deadline exceeded",
     "2026.10.15 14:14:28.514 T:00002374 INFO  [FiscalPrinter] > LIBFPTR_PARAM_DATA_TYPE (65587) = LIBFPTR_DT_SHORT_STATUS (41)",
     "2026.10.15 14:16:47.408 T:00002374 INFO  [Transport] recv fiscal (75) 75 30 30 30 3B (5 bytes total)",
     "2026.10.15 14:19:56.421 T:00002374 INFO  [FiscalPrinter] < LIBFPTR_PARAM_RECEIPT_PAPER_PRESENT (65594) = true",

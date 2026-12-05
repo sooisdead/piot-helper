@@ -4,6 +4,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import struct
 import time
 import winreg
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from . import checks, config, errorlog, fixes, knowledge, logs, stats
+from . import checks, config, errorlog, firewall, fixes, knowledge, logs, stats
 from .checks import FAIL, INFO, OK, WARN
 
 
@@ -238,10 +239,13 @@ def check_versions(cfg: dict) -> list[Finding]:
         elif v:
             out.append(Finding(OK, f"{label} {_fmt(v)} (минимум {_fmt(minimum)})", str(f)))
         if label == "Frontol" and v and v < knowledge.FRONTOL_EXPIRY_PROTECTION:
-            out.append(Finding(WARN, f"Frontol {_fmt(v)}: нет защиты от продажи просроченного маркированного товара",
-                               f"По сведениям поставщика, Frontol не даёт пробить просроченный маркированный товар начиная с "
-                               f"версии {_fmt(knowledge.FRONTOL_EXPIRY_PROTECTION)}. Подробности — в документации АТОЛ или у "
-                               "поддержки; обновите Frontol, если продаёте маркированные товары со сроком годности."))
+            out.append(Finding(WARN, f"Frontol {_fmt(v)}: ограничен контроль срока годности",
+                               "С Frontol 6.29.0 касса предупреждает о необходимости проверить дату на упаковке "
+                               "при офлайн-проверке."))
+        if label == "Frontol" and v and v < knowledge.FRONTOL_EXPIRY_RECHECK:
+            out.append(Finding(WARN, "Frontol: проверьте версию для повторной проверки при закрытии чека",
+                               "С 6.29.1 Frontol повторно запрашивает ГИС МТ при закрытии чека, если система "
+                               "была недоступна при первичной проверке: " + knowledge.FRONTOL_RECHECK_URL))
     if frontol and driver:
         try:
             a, b = pe_machine(frontol), pe_machine(driver)
@@ -264,7 +268,7 @@ def _probe(host: str, port: int, timeout: float = 3.0) -> tuple[bool, str]:
     except socket.gaierror:
         return False, "имя не разрешается (DNS)"
     except socket.timeout:
-        return False, "таймаут (порт, вероятно, закрыт файрволом)"
+        return False, "таймаут TCP"
     except OSError as e:
         return False, e.strerror or "ошибка соединения"
 
@@ -304,6 +308,20 @@ def check_external(cfg: dict) -> list[Finding]:
 
 
 # ---------- смена ----------
+
+def check_firewall(cfg: dict) -> list[Finding]:
+    findings = []
+    for level, title, detail, target in firewall.check():
+        fix = None
+        if target:
+            exe, profile = target
+            fix = Fix("Добавить исходящее правило ЕСМ",
+                      f"Разрешить {exe} исходящий TCP 443, 19100 и 19101 для профиля {profile}. "
+                      "Разрешение действует для любых адресов на этих портах.",
+                      lambda exe=exe, profile=profile: firewall.allow(exe, profile))
+        findings.append(Finding(level, title, detail, fix))
+    return findings
+
 
 SHIFT_RE = re.compile(r"shiftStatus\W{1,6}\{(.*?)\}", re.S)
 
@@ -422,18 +440,32 @@ def check_mark_stats(cfg: dict) -> list[Finding]:
 
 # ---------- срок годности и права кассиров ----------
 
-EXPIRE_RE = re.compile(r"expireDate\W{1,6}(\d{4})-(\d{2})-(\d{2})")
+EXPIRY_RESPONSE = re.compile(r'Получен HTTP-ответ\. Тело\s*|Ответ v1/codes/check response\s*=\s*')
+
+
+def _expiry_items(line: str) -> list:
+    marker = EXPIRY_RESPONSE.search(line)
+    if marker is None:
+        return []
+    try:
+        body, _ = json.JSONDecoder().raw_decode(line, marker.end())
+    except ValueError:
+        return []
+    if not isinstance(body, dict):
+        return []
+    items = body.get("codesResponse", body.get("codes"))
+    return items if isinstance(items, list) else []
 
 
 def check_expired_goods(cfg: dict) -> list[Finding]:
     """Сканировались ли коды с истёкшим сроком годности: ГИС МТ присылает expireDate в ответе на проверку кода (лог ЕСМ).
     Сами коды в находки не попадают. Факт сканирования не доказывает, что товар продан: запрет мог сработать."""
     hours = cfg.get("stats_hours", 24)
-    border = datetime.datetime.now() - datetime.timedelta(hours=hours)
-    today = datetime.date.today()
-    seen: set = set()
-    expired: list[tuple[datetime.datetime, datetime.date]] = []
-    checked = False
+    now = datetime.datetime.now()
+    border = now - datetime.timedelta(hours=hours)
+    seen: set[tuple[datetime.datetime, str, str | None]] = set()
+    expired: list[tuple[datetime.datetime, datetime.datetime]] = []
+    checked = missing = 0
     for entry in cfg["paths"]:
         if entry["kind"] != "log":
             continue
@@ -445,38 +477,52 @@ def check_expired_goods(cfg: dict) -> list[Finding]:
             except OSError:
                 continue
             for ln in lines:
-                if "expireDate" not in ln or "cis" not in ln:
+                if '"cis"' not in ln:
                     continue
                 t = logs.line_time(ln)
-                if not t or t < border:
+                if not t or not border <= t <= now:
                     continue
-                dates = []
-                for y, m, d in EXPIRE_RE.findall(ln):
+                for item in _expiry_items(ln):
+                    if not isinstance(item, dict):
+                        continue
+                    cis = item.get("cis")
+                    if not isinstance(cis, str) or not cis:
+                        continue
+                    raw = item.get("expireDate")
+                    raw = raw.strip() if isinstance(raw, str) else None
+                    key = (t, cis, raw or None)
+                    if key in seen:
+                        continue
+                    seen.add(key)
                     try:
-                        dates.append(datetime.date(int(y), int(m), int(d)))
+                        # ЦРПТ предписывает сравнивать с местным временем проверки без пересчёта зоны expireDate.
+                        expiry = datetime.datetime.fromisoformat(raw or "").replace(tzinfo=None)
                     except ValueError:
-                        pass
-                if not dates:
-                    continue
-                key = (t.replace(microsecond=0), tuple(sorted(dates)))  # ответ пишется в лог дважды — считаем один раз
-                if key in seen:
-                    continue
-                seen.add(key)
-                checked = True
-                bad = [d for d in dates if d < today]
-                if bad:
-                    expired.append((t, min(bad)))
+                        missing += 1
+                        continue
+                    checked += 1
+                    if expiry <= t:
+                        expired.append((t, expiry))
+    out = []
     if expired:
         last = max(t for t, _ in expired)
         oldest = min(d for _, d in expired)
-        return [Finding(WARN, f"Сканировались коды с истёкшим сроком годности: {len(expired)} за {hours} ч (последний {last:%d.%m %H:%M})",
-                        f"ГИС МТ вернул срок годности в прошлом (самый давний {oldest:%d.%m.%Y}). Это не значит, что товар продан: "
-                        "запрет мог сработать. Но если кассир смог его пробить — риск штрафа. Проверьте права кассиров во Frontol "
-                        "(отдельная находка ниже) и версию Frontol (6.29.0+). Сами коды в отчёт не попадают.")]
+        out.append(Finding(WARN, f"Проверки кодов с истёкшим сроком: {len(expired)} за {hours} ч (последняя {last:%d.%m %H:%M})",
+                           f"Срок уже истёк на момент проверки (самая ранняя дата истечения {oldest:%d.%m.%Y %H:%M:%S}). "
+                           "По журналу ЕСМ видно результат проверки марки. Факт продажи уточняйте по фискальному чеку "
+                           "и журналу Frontol. Если товар прошёл, проверьте реакцию Frontol и права кассира."))
+    if missing:
+        out.append(Finding(INFO, f"Ответы без пригодного срока годности: {missing} за {hours} ч",
+                           "В ответе по марке поле expireDate отсутствует, пустое или содержит некорректную дату. "
+                           "Для товара с ограниченным сроком сверяйте дату на упаковке и режим проверки этой марки. "
+                           "В офлайн-режиме срок из ГИС МТ не передаётся, а у отдельных товарных групп он может отсутствовать."))
+    if out:
+        return out
     if checked:
-        return [Finding(OK, f"Кодов с истёкшим сроком годности за {hours} ч не сканировалось")]
+        return [Finding(OK, f"В ответах с датой за {hours} ч просрочка на момент проверки не выявлена")]
     return [Finding(INFO, f"Срок годности проверенных кодов за {hours} ч не определён",
-                    "В логах ЕСМ нет ответов проверки кода с expireDate (нет продаж или логи ЕСМ не добавлены на вкладке «Пути»).")]
+                    "В просмотренных журналах ЕСМ нет распознанных ответов по маркам. Проверьте путь к журналам "
+                    "на вкладке «Пути», период диагностики и время чека.")]
 
 
 def check_frontol_rights(cfg: dict) -> list[Finding]:
@@ -551,6 +597,38 @@ def check_proxy(cfg: dict) -> list[Finding]:
 
 # ---------- ошибки в логах ----------
 
+AUTH_ENDPOINT = re.compile(
+    r"""https://(cdn(?:0[1-9]|1[01])(?:-ts)?\.crpt\.ru):19101/api/v4/auth(?=["'\\\s?]|$)""", re.I)
+
+
+def _check_auth_endpoint(host: str) -> str:
+    address = f"{host}:19101"
+    context = ssl.create_default_context()
+    tcp_connected = False
+    try:
+        with socket.create_connection((host, 19101), timeout=4.0) as connection:
+            tcp_connected = True
+            with context.wrap_socket(connection, server_hostname=host):
+                pass
+    except socket.gaierror:
+        return f"{address}: DNS не разрешает имя. Проверьте DNS на компьютере, где работает ЕСМ."
+    except ssl.SSLCertVerificationError:
+        return (f"{address}: TCP доступен, сертификат не прошёл проверку. "
+                "Проверьте дату и время, доверенные корневые сертификаты и проверку HTTPS на шлюзе.")
+    except ssl.SSLError as exc:
+        return f"{address}: сбой TLS. Проверьте TLS-фильтрацию на шлюзе. Детали: {exc}"
+    except TimeoutError:
+        if tcp_connected:
+            return f"{address}: TCP доступен, истекло время согласования TLS. Проверьте TLS-фильтрацию на шлюзе."
+        return f"{address}: таймаут TCP. Проверьте маршрут и разрешение исходящего TCP 19101 на кассе и шлюзе."
+    except OSError as exc:
+        return (f"{address}: соединение не установлено или прервано. Проверьте маршрут и разрешение исходящего "
+                f"TCP 19101 на кассе и шлюзе. Детали: {exc}")
+    return (f"{address}: DNS, TCP и TLS доступны с этого ПК. Повторите «Установка КК» в ЕСМ. "
+            "Если таймаут повторится, передайте в ЕСП время попытки и журнал ЕСМ. "
+            "Проверка соединения не выполняет запрос авторизации.")
+
+
 def check_logs(cfg: dict) -> list[Finding]:
     rules = [(r, re.compile(r.pattern, re.I)) for r in knowledge.RULES]
     out, any_log = [], False
@@ -581,6 +659,14 @@ def check_logs(cfg: dict) -> list[Finding]:
             title = f"{where}: {rule.title} (за {cfg['recent_hours']} ч: {len(hits)})" if has_ts else \
                 f"{where}: {rule.title} (совпадений: {len(hits)})"
             detail = f"{rule.advice}\nПоследняя строка: {hits[-1].strip()[:200]}"
+            fix = None
+            if rule.key == "ts_auth_timeout":
+                endpoint = AUTH_ENDPOINT.search(hits[-1])
+                if endpoint:
+                    host = endpoint.group(1).lower()
+                    fix = Fix(f"Проверить {host}:19101",
+                              "Проверить DNS, исходящий TCP и TLS с компьютера, на котором запущен PIoTHelper.",
+                              lambda host=host: _check_auth_endpoint(host), needs_admin=False)
             last = next((logs.line_time(ln) for ln in reversed(hits) if logs.line_time(ln)), None)
             if rule.key in knowledge.TRANSIENT_KEYS and last and has_ts:
                 quiet = (datetime.datetime.now() - last).total_seconds() / 60
@@ -594,7 +680,7 @@ def check_logs(cfg: dict) -> list[Finding]:
                     left = (datetime.date(int(m.group(3)), int(m.group(2)), int(m.group(1))) - datetime.date.today()).days
                     title += f" — льготный срок до {m.group(1)}.{m.group(2)}.{m.group(3)} (осталось дн.: {left})"
                     level = FAIL if left <= 3 else WARN
-            out.append(Finding(level, title, detail))
+            out.append(Finding(level, title, detail, fix))
     if not any_log:
         out.append(Finding(INFO, "Логи не проанализированы", "Укажите пути к логам на вкладке «Пути»."))
     elif not out:
@@ -605,7 +691,7 @@ def check_logs(cfg: dict) -> list[Finding]:
 CHECKS = [
     ("Службы", check_services), ("Порты", check_ports), ("Время", check_time), ("Сертификаты", check_certs),
     ("Конфиг ЕСМ", check_esm_config), ("Версии", check_versions), ("Версия ЕСМ", check_esm_version),
-    ("Внешние адреса", check_external), ("Смена", check_shift), ("Прокси", check_proxy),
+    ("Внешние адреса", check_external), ("Windows Firewall", check_firewall), ("Смена", check_shift), ("Прокси", check_proxy),
     ("Статистика проверок", check_mark_stats), ("Срок годности", check_expired_goods),
     ("Права Frontol", check_frontol_rights), ("Ночной перезапуск", check_nightly_restart), ("Логи", check_logs),
 ]

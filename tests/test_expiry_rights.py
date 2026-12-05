@@ -33,7 +33,7 @@ def test_expired_code_is_reported_without_printing_the_code(cfg, tmp_path):
     res = diagnose.check_expired_goods(_cfg(cfg, tmp_path, _resp(_days(-3))))
     assert res[0].level == "warn" and "1 за 24 ч" in res[0].title
     assert "0104600000" not in res[0].title + res[0].detail          # сам код маркировки наружу не попадает
-    assert "Это не значит, что товар продан" in res[0].detail
+    assert "Факт продажи уточняйте по фискальному чеку" in res[0].detail
 
 
 def test_valid_codes_are_ok(cfg, tmp_path):
@@ -47,8 +47,20 @@ def test_duplicate_log_lines_count_once_and_distinct_checks_count_separately(cfg
     assert res[0].level == "warn" and "2 за 24 ч" in res[0].title
 
 
-def test_expiry_on_todays_date_is_still_valid(cfg, tmp_path):
-    assert diagnose.check_expired_goods(_cfg(cfg, tmp_path, _resp(_days(0))))[0].level == "ok"
+@pytest.mark.parametrize("clock,level", [("09:59:59", "ok"), ("10:00:00", "warn"), ("10:00:01", "warn")])
+def test_expiry_compares_time_at_check_without_converting_expiry_zone(cfg, tmp_path, clock, level):
+    cfg["stats_hours"] = 48
+    day = _days(-1)
+    lines = [f'{day} {clock} DBG Ответ v1/codes/check response='
+             f'{{"codesResponse":[{{"cis":"x","expireDate":"{day}T10:00:00.000Z"}}]}}']
+    assert diagnose.check_expired_goods(_cfg(cfg, tmp_path, lines))[0].level == level
+
+
+def test_mixed_response_does_not_hide_missing_expiry(cfg, tmp_path):
+    lines = [line.replace(',"found":true}', ',"found":true},{"cis":"missing"}') for line in _resp(_days(5))]
+    result = diagnose.check_expired_goods(_cfg(cfg, tmp_path, lines))
+    assert len(result) == 1 and result[0].level == "info" and "1 за 24 ч" in result[0].title
+    assert "missing" not in result[0].title + result[0].detail
 
 
 def test_old_checks_outside_the_window_are_ignored(cfg, tmp_path):
@@ -106,11 +118,13 @@ def _frontol_cfg(cfg, tmp_path, monkeypatch, version):
     return cfg
 
 
-@pytest.mark.parametrize("version,warns", [("6.28.8.1", True), ("6.29.1.0", False), ("6.30.0.5", False)])
-def test_frontol_expiry_protection_version(cfg, tmp_path, monkeypatch, version, warns):
+@pytest.mark.parametrize("version,offline,recheck", [
+    ("6.28.8.1", True, True), ("6.29.0", False, True), ("6.29.1.0", False, False), ("6.30.0.5", False, False),
+])
+def test_frontol_expiry_protection_version(cfg, tmp_path, monkeypatch, version, offline, recheck):
     res = diagnose.check_versions(_frontol_cfg(cfg, tmp_path, monkeypatch, version))
-    hits = [f for f in res if "просроченного маркированного" in f.title]
-    assert bool(hits) is warns and (not hits or hits[0].level == "warn")
+    assert any("ограничен контроль срока" in f.title and f.level == "warn" for f in res) is offline
+    assert any("при закрытии чека" in f.title and f.level == "warn" for f in res) is recheck
 
 
 def test_expired_rule_matches_and_is_in_bundled_rules():
